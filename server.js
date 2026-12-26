@@ -338,6 +338,23 @@ io.on("connection", (socket) => {
         }
     });
 
+    // Relay live striker placement while the active player is positioning.
+    socket.on("striker_position", (payload = {}) => {
+        const roomId = String(payload.roomId || "");
+        const room = activeRooms.get(roomId);
+        const x = Number(payload.x);
+
+        if (!room || !room.started || room.completed || !socket.rooms.has(roomId)) return;
+        if (socket.user.uid !== room.activeUid || room.pendingShot !== null) return;
+        if (!Number.isFinite(x) || x < 175 || x > 565) return;
+
+        socket.to(roomId).emit("striker_position", {
+            roomId,
+            x,
+            playerId: socket.user.uid === room.player1Uid ? "PLAYER_1" : "PLAYER_2"
+        });
+    });
+
     // ------------------------------------
     // Online carrom: accept only the active player's shot.
     socket.on("shot_started", (payload = {}) => {
