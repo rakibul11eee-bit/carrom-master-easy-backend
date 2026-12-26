@@ -141,7 +141,49 @@ io.use(async (socket, next) => {
 // ========================================
 
 const matchmakingQueue = [];
+
+// Active online games, indexed by room ID. The server owns turn order and timers.
 const activeRooms = new Map();
+const TURN_DURATION_MS = 30_000;
+
+function clearRoomTimer(room) {
+    if (room?.turnTimer) clearTimeout(room.turnTimer);
+    if (room) room.turnTimer = null;
+}
+
+function currentTurnName(room) {
+    return room.activeUid === room.player1Uid ? "PLAYER_1" : "PLAYER_2";
+}
+
+function startTurnTimer(room) {
+    clearRoomTimer(room);
+    if (!room || !room.started || room.pendingShot) return;
+    room.turnDeadlineAt = Date.now() + TURN_DURATION_MS;
+    room.turnTimer = setTimeout(() => {
+        if (!activeRooms.has(room.roomId) || room.pendingShot) return;
+        room.activeUid = room.activeUid === room.player1Uid
+            ? room.player2Uid
+            : room.player1Uid;
+        room.sequence += 1;
+        startTurnTimer(room);
+        io.to(room.roomId).emit("turn_timeout", {
+            roomId: room.roomId,
+            sequence: room.sequence,
+            activeUid: room.activeUid,
+            currentTurn: currentTurnName(room),
+            turnDeadlineAt: room.turnDeadlineAt,
+            message: "Time expired. Turn passed to the opponent."
+        });
+    }, TURN_DURATION_MS);
+}
+
+function removeRoom(roomId, message) {
+    const room = activeRooms.get(roomId);
+    if (!room) return;
+    clearRoomTimer(room);
+    if (message) io.to(roomId).emit("opponent_disconnected", { message });
+    activeRooms.delete(roomId);
+}
 
 // ========================================
 // Socket Connections
@@ -233,30 +275,34 @@ io.on("connection", (socket) => {
         socket.join(roomId);
         opponentSocket.join(roomId);
 
+        // Stable seats: queue opponent is Player 1 (White), current player is Player 2 (Black).
+        // The opening player is selected randomly for every new match.
+        const firstTurn = Math.random() < 0.5 ? "PLAYER_1" : "PLAYER_2";
         const matchData = {
             roomId: roomId,
-
             players: [
-                {
-                    uid: opponent.uid,
-                    name: opponent.name
-                },
-                {
-                    uid: currentPlayer.uid,
-                    name: currentPlayer.name
-                }
-            ]
+                { uid: opponent.uid, name: opponent.name },
+                { uid: currentPlayer.uid, name: currentPlayer.name }
+            ],
+            firstTurn: firstTurn
         };
 
-        // Player at index 0 starts as Player 1 (White).
-        activeRooms.set(roomId, {
+        // Create the server-owned match state.
+        const room = {
             roomId,
             player1Uid: opponent.uid,
             player2Uid: currentPlayer.uid,
-            activeUid: opponent.uid,
+            activeUid: firstTurn === "PLAYER_1" ? opponent.uid : currentPlayer.uid,
+            firstTurn,
             sequence: 0,
-            pendingShot: null
-        });
+            pendingShot: null,
+            started: false,
+            completed: false,
+            readyPlayers: new Set(),
+            turnDeadlineAt: 0,
+            turnTimer: null
+        };
+        activeRooms.set(roomId, room);
         socket.data.roomId = roomId;
         opponentSocket.data.roomId = roomId;
 
@@ -273,6 +319,25 @@ io.on("connection", (socket) => {
 
     });
 
+    // Both clients must enter the board before the 30-second opening clock starts.
+    socket.on("game_ready", () => {
+        const roomId = socket.data.roomId;
+        const room = activeRooms.get(roomId);
+        if (!room || ![room.player1Uid, room.player2Uid].includes(socket.user.uid)) return;
+        room.readyPlayers.add(socket.user.uid);
+        if (!room.started && room.readyPlayers.size === 2) {
+            room.started = true;
+            startTurnTimer(room);
+            io.to(roomId).emit("game_started", {
+                roomId,
+                firstTurn: room.firstTurn,
+                activeUid: room.activeUid,
+                sequence: room.sequence,
+                turnDeadlineAt: room.turnDeadlineAt
+            });
+        }
+    });
+
     // ------------------------------------
     // Online carrom: accept only the active player's shot.
     socket.on("shot_started", (payload = {}) => {
@@ -281,7 +346,11 @@ io.on("connection", (socket) => {
         const shot = payload.shot || {};
         const sequence = Number(payload.sequence);
 
-        if (!room || !socket.rooms.has(roomId)) return;
+        if (!room || !room.started || room.completed || !socket.rooms.has(roomId)) return;
+        if (room.turnDeadlineAt && Date.now() >= room.turnDeadlineAt) {
+            socket.emit("game_error", { message: "Your 30-second turn has expired." });
+            return;
+        }
         if (socket.user.uid !== room.activeUid) {
             socket.emit("game_error", { message: "It is not your turn." });
             return;
@@ -301,8 +370,10 @@ io.on("connection", (socket) => {
             return;
         }
 
+        clearRoomTimer(room);
+        room.turnDeadlineAt = 0;
         room.pendingShot = { uid: socket.user.uid, sequence };
-        socket.to(roomId).emit("shot_started", {
+        io.to(roomId).emit("shot_started", {
             roomId, sequence, shooterUid: socket.user.uid,
             shot: { x, angle, power }
         });
@@ -371,17 +442,29 @@ io.on("connection", (socket) => {
         room.activeUid = nextTurnUid;
         room.sequence += 1;
         room.pendingShot = null;
-        io.to(roomId).emit("shot_result", { roomId, sequence, snapshot });
+        room.completed = snapshot.winner != null && snapshot.winner !== "" && snapshot.winner !== "null";
+        if (room.completed) {
+            clearRoomTimer(room);
+            room.turnDeadlineAt = 0;
+        } else {
+            startTurnTimer(room);
+        }
+        io.to(roomId).emit("shot_result", {
+            roomId,
+            sequence,
+            nextSequence: room.sequence,
+            activeUid: room.activeUid,
+            currentTurn: nextTurn,
+            turnDeadlineAt: room.turnDeadlineAt,
+            snapshot
+        });
     });
 
     socket.on("leave_game", () => {
         const roomId = socket.data.roomId;
         if (!roomId) return;
-        socket.to(roomId).emit("opponent_disconnected", {
-            message: "Your opponent left the match."
-        });
+        removeRoom(roomId, "Your opponent left the match.");
         socket.leave(roomId);
-        activeRooms.delete(roomId);
         socket.data.roomId = null;
     });
 
@@ -396,11 +479,8 @@ io.on("connection", (socket) => {
 
         const roomId = socket.data.roomId;
         if (roomId) {
-            socket.to(roomId).emit("opponent_disconnected", {
-                message: "Your opponent left the match."
-            });
+            removeRoom(roomId, "Your opponent left the match.");
             socket.leave(roomId);
-            activeRooms.delete(roomId);
             socket.data.roomId = null;
         }
         socket.emit("match_cancelled");
@@ -423,10 +503,7 @@ io.on("connection", (socket) => {
 
         const roomId = socket.data.roomId;
         if (roomId) {
-            socket.to(roomId).emit("opponent_disconnected", {
-                message: "Your opponent disconnected."
-            });
-            activeRooms.delete(roomId);
+            removeRoom(roomId, "Your opponent disconnected.");
         }
 
         console.log(
