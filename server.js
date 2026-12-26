@@ -247,6 +247,19 @@ io.on("connection", (socket) => {
             ]
         };
 
+        // Player at index 0 starts as Player 1 (White).
+        activeRooms.set(roomId, {
+            roomId,
+            player1Uid: opponent.uid,
+            player2Uid: currentPlayer.uid,
+            activeUid: opponent.uid,
+            sequence: 0,
+            pendingShot: null
+        });
+        socket.data.roomId = roomId;
+        opponentSocket.data.roomId = roomId;
+
+
         io.to(roomId).emit(
             "match_found",
             matchData
@@ -260,26 +273,138 @@ io.on("connection", (socket) => {
     });
 
     // ------------------------------------
+    // Online carrom: accept only the active player's shot.
+    socket.on("shot_started", (payload = {}) => {
+        const roomId = String(payload.roomId || "");
+        const room = activeRooms.get(roomId);
+        const shot = payload.shot || {};
+        const sequence = Number(payload.sequence);
+
+        if (!room || !socket.rooms.has(roomId)) return;
+        if (socket.user.uid !== room.activeUid) {
+            socket.emit("game_error", { message: "It is not your turn." });
+            return;
+        }
+        if (sequence !== room.sequence || room.pendingShot !== null) {
+            socket.emit("game_error", { message: "Invalid or duplicate shot." });
+            return;
+        }
+
+        const x = Number(shot.x);
+        const angle = Number(shot.angle);
+        const power = Number(shot.power);
+        if (!Number.isFinite(x) || x < 175 || x > 565 ||
+            !Number.isFinite(angle) || !Number.isFinite(power) ||
+            power < 8 || power > 44) {
+            socket.emit("game_error", { message: "Invalid shot parameters." });
+            return;
+        }
+
+        room.pendingShot = { uid: socket.user.uid, sequence };
+        socket.to(roomId).emit("shot_started", {
+            roomId, sequence, shooterUid: socket.user.uid,
+            shot: { x, angle, power }
+        });
+    });
+
+    // Relay live physics frames from the player whose turn is active.
+    // Frames are throttled by the Android client; only the shot owner may publish them.
+    socket.on("shot_frame", (payload = {}) => {
+        const roomId = String(payload.roomId || "");
+        const room = activeRooms.get(roomId);
+        const sequence = Number(payload.sequence);
+        const frame = payload.frame;
+
+        if (!room || !socket.rooms.has(roomId)) return;
+        if (!room.pendingShot ||
+            room.pendingShot.uid !== socket.user.uid ||
+            room.pendingShot.sequence !== sequence ||
+            sequence !== room.sequence) return;
+
+        if (!frame || typeof frame !== "object" ||
+            !Array.isArray(frame.pieces) || frame.pieces.length > 21) return;
+
+        // Keep frames small and reject malformed coordinates/velocities.
+        const valid = frame.pieces.every((piece) =>
+            piece && typeof piece.id === "string" &&
+            Number.isFinite(Number(piece.x)) &&
+            Number.isFinite(Number(piece.y)) &&
+            Number.isFinite(Number(piece.vx)) &&
+            Number.isFinite(Number(piece.vy))
+        );
+        if (!valid) return;
+
+        socket.to(roomId).emit("shot_frame", {
+            roomId,
+            sequence,
+            frame
+        });
+    });
+
+    socket.on("shot_result", (payload = {}) => {
+        const roomId = String(payload.roomId || "");
+        const room = activeRooms.get(roomId);
+        const sequence = Number(payload.sequence);
+        const snapshot = payload.snapshot;
+        const nextTurn = String(payload.nextTurn || "");
+        const nextTurnUid = nextTurn === "PLAYER_1"
+            ? room?.player1Uid
+            : nextTurn === "PLAYER_2"
+                ? room?.player2Uid
+                : "";
+
+        if (!room || !socket.rooms.has(roomId)) return;
+        if (!room.pendingShot ||
+            room.pendingShot.uid !== socket.user.uid ||
+            room.pendingShot.sequence !== sequence ||
+            sequence !== room.sequence) return;
+
+        if (!snapshot || typeof snapshot !== "object" ||
+            !Array.isArray(snapshot.pieces) || snapshot.pieces.length > 20 ||
+            ![room.player1Uid, room.player2Uid].includes(nextTurnUid) ||
+            snapshot.currentTurn !== nextTurn) {
+            socket.emit("game_error", { message: "Invalid game result." });
+            return;
+        }
+
+        room.activeUid = nextTurnUid;
+        room.sequence += 1;
+        room.pendingShot = null;
+        io.to(roomId).emit("shot_result", { roomId, sequence, snapshot });
+    });
+
+    socket.on("leave_game", () => {
+        const roomId = socket.data.roomId;
+        if (!roomId) return;
+        socket.to(roomId).emit("opponent_disconnected", {
+            message: "Your opponent left the match."
+        });
+        socket.leave(roomId);
+        activeRooms.delete(roomId);
+        socket.data.roomId = null;
+    });
+
     // Cancel Matchmaking
     // ------------------------------------
 
     socket.on("cancel_match", () => {
+        const index = matchmakingQueue.findIndex(
+            (player) => player.socketId === socket.id
+        );
+        if (index !== -1) matchmakingQueue.splice(index, 1);
 
-        const index =
-            matchmakingQueue.findIndex(
-                (player) =>
-                    player.socketId === socket.id
-            );
-
-        if (index !== -1) {
-            matchmakingQueue.splice(index, 1);
+        const roomId = socket.data.roomId;
+        if (roomId) {
+            socket.to(roomId).emit("opponent_disconnected", {
+                message: "Your opponent left the match."
+            });
+            socket.leave(roomId);
+            activeRooms.delete(roomId);
+            socket.data.roomId = null;
         }
-
         socket.emit("match_cancelled");
-
     });
 
-    // ------------------------------------
     // Disconnect
     // ------------------------------------
 
@@ -293,6 +418,14 @@ io.on("connection", (socket) => {
 
         if (index !== -1) {
             matchmakingQueue.splice(index, 1);
+        }
+
+        const roomId = socket.data.roomId;
+        if (roomId) {
+            socket.to(roomId).emit("opponent_disconnected", {
+                message: "Your opponent disconnected."
+            });
+            activeRooms.delete(roomId);
         }
 
         console.log(
