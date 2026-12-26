@@ -460,10 +460,37 @@ io.on("connection", (socket) => {
         });
     });
 
+    // A player explicitly leaving an active match forfeits; the opponent is declared winner.
+    socket.on("forfeit_game", (payload = {}) => {
+        const roomId = String(payload.roomId || socket.data.roomId || "");
+        const room = activeRooms.get(roomId);
+        if (!room || room.completed || !socket.rooms.has(roomId)) return;
+        if (![room.player1Uid, room.player2Uid].includes(socket.user.uid)) return;
+        clearRoomTimer(room);
+        room.turnDeadlineAt = 0;
+        room.completed = true;
+        room.pendingShot = null;
+        const winnerUid = socket.user.uid === room.player1Uid ? room.player2Uid : room.player1Uid;
+        io.to(roomId).emit("game_forfeit", {
+            roomId,
+            loserUid: socket.user.uid,
+            winnerUid,
+            player1Uid: room.player1Uid,
+            player2Uid: room.player2Uid,
+            message: "A player forfeited the match."
+        });
+    });
+
     socket.on("leave_game", () => {
         const roomId = socket.data.roomId;
         if (!roomId) return;
-        removeRoom(roomId, "Your opponent left the match.");
+        const room = activeRooms.get(roomId);
+        if (room?.completed) {
+            clearRoomTimer(room);
+            activeRooms.delete(roomId);
+        } else {
+            removeRoom(roomId, "Your opponent left the match.");
+        }
         socket.leave(roomId);
         socket.data.roomId = null;
     });
