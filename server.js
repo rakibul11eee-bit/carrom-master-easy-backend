@@ -141,6 +141,7 @@ io.use(async (socket, next) => {
 // ========================================
 
 const matchmakingQueue = [];
+const activeRooms = new Map();
 
 // ========================================
 // Socket Connections
